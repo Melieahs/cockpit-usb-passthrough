@@ -1,0 +1,11 @@
+{
+  "name": "cockpit-usb-passthrough-ui-tests",
+  "private": true,
+  "description": "Headless Firefox UI tests for the Cockpit USB passthrough plugin",
+  "scripts": {
+    "test": "node ui_test.js"
+  },
+  "dependencies": {
+    "puppeteer-core": "^26.3.0"
+  }
+}

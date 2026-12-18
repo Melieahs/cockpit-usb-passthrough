@@ -1,0 +1,664 @@
+#!/usr/bin/env python3
+"""cockpit-usb-passthrough — Cockpit「USB 直通」插件的后端助手与自动直通守护进程。
+
+由 Cockpit 前端通过 cockpit.spawn() 调用（优先以 root 身份运行），
+所有子命令都把结果以 JSON 打印到标准输出；领域错误返回 {"ok": false, "msg": ...}。
+
+依赖：python3（仅标准库）、virsh（libvirt）、lsusb（usbutils，缺失时回退 sysfs）。
+配置：默认 /var/lib/usb-passthrough-cockpit/config.json，
+      可用环境变量 USB_PASSTHROUGH_CONFIG 指定其他路径。
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import xml.etree.ElementTree as ET
+
+APP = "cockpit-usb-passthrough"
+VERSION = "1.0.0"
+SERVICE_NAME = "usb-passthrough-cockpit-auto.service"
+DEFAULT_CONFIG = "/var/lib/usb-passthrough-cockpit/config.json"
+VIRSH_URI = "qemu:///system"
+DEV_ID_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{4}$")
+QEMU_NS = "http://libvirt.org/schemas/domain/qemu/1.0"
+
+# virsh dumpxml 会使用 qemu: 前缀，注册后 ElementTree 重新序列化时保持前缀不变
+ET.register_namespace("qemu", QEMU_NS)
+
+
+class HelperError(Exception):
+    """可直接展示给用户的错误。"""
+
+
+# --------------------------------------------------------------------- 配置
+def config_path() -> str:
+    return os.environ.get("USB_PASSTHROUGH_CONFIG") or DEFAULT_CONFIG
+
+
+def load_config() -> dict:
+    """读取配置；文件不存在或损坏时返回空配置。"""
+    cfg = {"auto": {}}
+    try:
+        with open(config_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return cfg
+    if not isinstance(data, dict):
+        return cfg
+    auto = data.get("auto")
+    if isinstance(auto, dict):
+        clean = {}
+        for vm, ids in auto.items():
+            if not isinstance(vm, str) or not isinstance(ids, list):
+                continue
+            rules = []
+            for dev_id in ids:
+                if isinstance(dev_id, str) and DEV_ID_RE.match(dev_id) and dev_id not in rules:
+                    rules.append(dev_id)
+            if rules:
+                clean[vm] = rules
+        cfg["auto"] = clean
+    return cfg
+
+
+@contextlib.contextmanager
+def config_lock():
+    """对配置文件加排他锁，避免前端请求与守护进程互相覆盖。"""
+    path = config_path()
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def save_config(cfg: dict) -> None:
+    path = config_path()
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".json", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def permission_message() -> str:
+    return "权限不足：无法写入配置。请在 Cockpit 顶部开启「管理员访问」后重试。"
+
+
+# --------------------------------------------------------------------- libvirt
+def last_line(text: str) -> str:
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def clean_error(stderr: str, stdout: str = "") -> str:
+    msg = last_line(stderr) or last_line(stdout)
+    return re.sub(r"^error:\s*", "", msg) if msg else ""
+
+
+def virsh(*args: str, timeout: int = 25) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            ["virsh", "-c", VIRSH_URI, *args],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        raise HelperError("未找到 virsh 命令，请确认已安装 libvirt") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise HelperError("virsh 命令执行超时") from exc
+
+
+def virsh_or_raise(*args: str) -> subprocess.CompletedProcess:
+    result = virsh(*args)
+    if result.returncode != 0:
+        raise HelperError(clean_error(result.stderr, result.stdout) or "virsh 命令失败")
+    return result
+
+
+def virsh_msg(result: subprocess.CompletedProcess) -> str:
+    combined = "\n".join(part for part in (result.stdout, result.stderr) if part)
+    return clean_error(result.stderr, result.stdout) or last_line(combined) or "ok"
+
+
+def list_vms() -> list[dict]:
+    """返回 [{name, running}]，按名称排序。"""
+    result = virsh_or_raise("list", "--all", "--name")
+    names = sorted({line.strip() for line in result.stdout.splitlines() if line.strip()})
+    running_res = virsh("list", "--state-running", "--name")
+    running = set()
+    if running_res.returncode == 0:
+        running = {line.strip() for line in running_res.stdout.splitlines() if line.strip()}
+    return [{"name": name, "running": name in running} for name in names]
+
+
+def find_vm(vm: str) -> dict | None:
+    for item in list_vms():
+        if item["name"] == vm:
+            return item
+    return None
+
+
+def running_vm_names() -> set[str]:
+    result = virsh_or_raise("list", "--state-running", "--name")
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+
+
+def _hex4(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = value.strip().lower()
+    if text.startswith("0x"):
+        text = text[2:]
+    if not re.fullmatch(r"[0-9a-f]{1,4}", text):
+        return None
+    return f"{int(text, 16):04x}"
+
+
+def parse_hostdev_usb_ids(xml_text: str) -> set[str]:
+    """从（活动或非活动的）域 XML 中提取 USB hostdev 的 vid:pid 集合。"""
+    ids: set[str] = set()
+    if not xml_text.strip():
+        return ids
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        # 退路：按 hostdev 区块做正则匹配（兼容单/双引号）
+        block_re = re.compile(r"<hostdev\b[^>]*\btype=['\"]usb['\"][^>]*>.*?</hostdev>", re.S)
+        for block in block_re.findall(xml_text):
+            vendor = re.search(r"<vendor\s+id=['\"]([^'\"]+)['\"]", block)
+            product = re.search(r"<product\s+id=['\"]([^'\"]+)['\"]", block)
+            if vendor and product:
+                vid, pid = _hex4(vendor.group(1)), _hex4(product.group(1))
+                if vid and pid:
+                    ids.add(f"{vid}:{pid}")
+        return ids
+
+    for hostdev in root.iter("hostdev"):
+        if hostdev.get("type") != "usb":
+            continue
+        source = hostdev.find("source")
+        if source is None:
+            continue
+        vendor = source.find("vendor")
+        product = source.find("product")
+        if vendor is None or product is None:
+            continue
+        vid, pid = _hex4(vendor.get("id")), _hex4(product.get("id"))
+        if vid and pid:
+            ids.add(f"{vid}:{pid}")
+    return ids
+
+
+def hostdev_matches(hostdev: ET.Element, dev_id: str) -> bool:
+    source = hostdev.find("source")
+    if source is None:
+        return False
+    vendor = source.find("vendor")
+    product = source.find("product")
+    if vendor is None or product is None:
+        return False
+    vid, pid = _hex4(vendor.get("id")), _hex4(product.get("id"))
+    return f"{vid}:{pid}" == dev_id
+
+
+def attached_ids(vm: str) -> set[str]:
+    result = virsh_or_raise("dumpxml", vm)
+    return parse_hostdev_usb_ids(result.stdout)
+
+
+def fixed_ids(vm: str) -> set[str]:
+    result = virsh_or_raise("dumpxml", "--inactive", vm)
+    return parse_hostdev_usb_ids(result.stdout)
+
+
+def hostdev_xml(dev_id: str) -> str:
+    vid, pid = dev_id.split(":")
+    return (
+        "<hostdev mode='subsystem' type='usb' managed='yes'>\n"
+        "  <source>\n"
+        f"    <vendor id='0x{vid}'/>\n"
+        f"    <product id='0x{pid}'/>\n"
+        "  </source>\n"
+        "</hostdev>"
+    )
+
+
+def hostdev_element(dev_id: str) -> ET.Element:
+    vid, pid = dev_id.split(":")
+    hostdev = ET.Element("hostdev", {"mode": "subsystem", "type": "usb", "managed": "yes"})
+    source = ET.SubElement(hostdev, "source")
+    ET.SubElement(source, "vendor", {"id": f"0x{vid}"})
+    ET.SubElement(source, "product", {"id": f"0x{pid}"})
+    return hostdev
+
+
+def with_temp_file(content: str, callback):
+    """在私有临时目录写入文件并执行回调，避免上游在 /tmp 写可预测文件名的问题。"""
+    with tempfile.TemporaryDirectory(prefix=APP + "-") as directory:
+        path = os.path.join(directory, "device.xml")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return callback(path)
+
+
+def hotplug(vm: str, dev_id: str, add: bool) -> tuple[bool, str]:
+    action = "attach-device" if add else "detach-device"
+
+    def run(path: str) -> tuple[bool, str]:
+        result = virsh(action, vm, path, "--live")
+        return result.returncode == 0, virsh_msg(result)
+
+    return with_temp_file(hostdev_xml(dev_id), run)
+
+
+# --------------------------------------------------------------------- 设备
+LSUSB_RE = re.compile(
+    r"^Bus (\d+) Device (\d+): ID ([0-9a-fA-F]{4}):([0-9a-fA-F]{4})\s*(.*)$"
+)
+SYSFS_USB = "/sys/bus/usb/devices"
+
+
+def _read_sysfs(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def list_devices_sysfs() -> list[dict]:
+    """lsusb 不可用时，直接从 sysfs 枚举 USB 设备。"""
+    try:
+        entries = os.listdir(SYSFS_USB)
+    except OSError as exc:
+        raise HelperError("未找到 lsusb 命令，且无法读取 /sys/bus/usb/devices") from exc
+
+    devices = []
+    for entry in entries:
+        if "-" not in entry:  # 跳过 usb1 这类根集线器
+            continue
+        base = os.path.join(SYSFS_USB, entry)
+        vid = _read_sysfs(os.path.join(base, "idVendor")).lower()
+        pid = _read_sysfs(os.path.join(base, "idProduct")).lower()
+        if vid == "1d6b" or not DEV_ID_RE.match(f"{vid}:{pid}"):
+            continue
+        bus = _read_sysfs(os.path.join(base, "busnum"))
+        dev = _read_sysfs(os.path.join(base, "devnum"))
+        name = _read_sysfs(os.path.join(base, "product")) or _read_sysfs(os.path.join(base, "manufacturer"))
+        devices.append({
+            "id": f"{vid}:{pid}", "vid": vid, "pid": pid,
+            "name": name or "未命名设备",
+            "bus": f"{int(bus):03d}" if bus.isdigit() else bus,
+            "device": f"{int(dev):03d}" if dev.isdigit() else dev,
+        })
+    devices.sort(key=lambda d: (d["bus"], d["device"]))
+    return devices
+
+
+def list_devices() -> list[dict]:
+    try:
+        result = subprocess.run(["lsusb"], capture_output=True, text=True, timeout=10)
+    except FileNotFoundError:
+        return list_devices_sysfs()
+    except subprocess.TimeoutExpired as exc:
+        raise HelperError("lsusb 命令执行超时") from exc
+    if result.returncode != 0:
+        raise HelperError(clean_error(result.stderr, result.stdout) or "lsusb 执行失败")
+
+    devices = []
+    for line in result.stdout.splitlines():
+        match = LSUSB_RE.match(line)
+        if not match:
+            continue
+        bus, dev, vid, pid, name = match.groups()
+        vid, pid = vid.lower(), pid.lower()
+        if vid == "1d6b":  # Linux Foundation root hub
+            continue
+        devices.append({
+            "id": f"{vid}:{pid}", "vid": vid, "pid": pid,
+            "name": name.strip() or "未命名设备",
+            "bus": f"{int(bus):03d}", "device": f"{int(dev):03d}",
+        })
+    return devices
+
+
+# --------------------------------------------------------------------- 固定直通
+def set_fixed(vm: str, dev_id: str, on: bool) -> tuple[bool, str]:
+    """增删虚拟机持久配置（--inactive XML）里的 USB hostdev，然后 virsh define。"""
+    result = virsh("dumpxml", "--inactive", vm)
+    if result.returncode != 0:
+        return False, clean_error(result.stderr, result.stdout) or "无法读取虚拟机配置"
+
+    try:
+        root = ET.fromstring(result.stdout)
+    except ET.ParseError:
+        return False, "无法解析虚拟机 XML"
+
+    devices = root.find("devices")
+    if devices is None:
+        return False, "无法解析虚拟机 XML（找不到 devices 节点）"
+
+    matches = [
+        node for node in list(devices)
+        if node.tag == "hostdev" and node.get("type") == "usb" and hostdev_matches(node, dev_id)
+    ]
+
+    if on:
+        if matches:
+            return True, "该设备已在固定清单中"
+        devices.append(hostdev_element(dev_id))
+    else:
+        if not matches:
+            return True, "该设备本来就不在固定清单中"
+        for node in matches:
+            devices.remove(node)
+
+    xml_text = ET.tostring(root, encoding="unicode")
+
+    def define(path: str) -> tuple[bool, str]:
+        define_res = virsh("define", path)
+        if define_res.returncode != 0:
+            return False, virsh_msg(define_res)
+        return True, ("已加入固定直通（开机自动挂载）" if on else "已移除固定直通")
+
+    return with_temp_file(xml_text, define)
+
+
+# --------------------------------------------------------------------- 后台服务
+def _systemctl(scope: str, *args: str) -> tuple[int, str, str]:
+    command = ["systemctl"]
+    if scope == "user":
+        command.append("--user")
+    command.extend(args)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return 127, "", ""
+    return result.returncode, result.stdout.strip(), result.stderr.strip()
+
+
+def _unit_scope() -> str | None:
+    """找到后台自动直通服务所在的作用域（system 优先，其次非 root 的 user）。"""
+    rc, _, _ = _systemctl("system", "cat", SERVICE_NAME)
+    if rc == 0:
+        return "system"
+    if os.geteuid() != 0:
+        rc, _, _ = _systemctl("user", "cat", SERVICE_NAME)
+        if rc == 0:
+            return "user"
+    return None
+
+
+def auto_daemon_status() -> dict:
+    scope = _unit_scope()
+    if scope is None:
+        return {"available": False, "active": False, "scope": None}
+    rc, out, _ = _systemctl(scope, "is-active", SERVICE_NAME)
+    active = rc == 0 and out.splitlines()[0].strip() == "active" if out else False
+    return {"available": True, "active": active, "scope": scope}
+
+
+def service_start() -> dict:
+    scope = _unit_scope()
+    if scope is None:
+        return {"ok": False, "msg": "未安装自动直通后台服务（usb-passthrough-cockpit-auto.service）"}
+    rc, out, err = _systemctl(scope, "enable", "--now", SERVICE_NAME)
+    if rc != 0:
+        detail = clean_error(err, out)
+        if re.search(r"access denied|permission|not authorized|polic", detail, re.I):
+            detail = "权限不足：请在 Cockpit 顶部开启「管理员访问」后重试。"
+        return {"ok": False, "msg": detail or "启动后台服务失败", "autoDaemon": auto_daemon_status()}
+    return {"ok": True, "msg": "后台自动直通服务已启动", "autoDaemon": auto_daemon_status()}
+
+
+def run_auto_daemon() -> int:
+    """每 2 秒扫描一次主机 USB 设备，把符合自动规则的设备挂进运行中的虚拟机。"""
+    interval = 2.0
+    try:
+        interval = max(0.05, float(os.environ.get("USB_PASSTHROUGH_INTERVAL", "2")))
+    except ValueError:
+        pass
+
+    stop_event = threading.Event()
+
+    def handle_signal(signum, frame):
+        stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(OSError):
+            signal.signal(sig, handle_signal)
+
+    print(f"{APP} {VERSION}: 自动直通守护进程已启动（间隔 {interval:g}s）", flush=True)
+    last_error = ""
+
+    def log_error(message: str) -> None:
+        nonlocal last_error
+        if message != last_error:
+            print(f"[auto] {message}", flush=True)
+            last_error = message
+
+    while not stop_event.is_set():
+        try:
+            rules = load_config().get("auto") or {}
+            if rules:
+                running = running_vm_names()
+                active_rules = {vm: set(ids) for vm, ids in rules.items() if vm in running and ids}
+                if active_rules:
+                    host_ids = {dev["id"] for dev in list_devices()}
+                    for vm, wanted in active_rules.items():
+                        wanted &= host_ids
+                        if not wanted:
+                            continue
+                        have = attached_ids(vm)
+                        for dev_id in sorted(wanted - have):
+                            if stop_event.is_set():
+                                break
+                            ok, msg = hotplug(vm, dev_id, True)
+                            if ok:
+                                print(f"[auto] {vm} <- {dev_id}", flush=True)
+                            else:
+                                log_error(f"{vm} 挂载 {dev_id} 失败：{msg}")
+            if last_error:
+                last_error = ""
+        except HelperError as exc:
+            log_error(str(exc))
+        except Exception as exc:  # 守护进程不能因单次异常退出
+            log_error(f"未预期的错误：{exc}")
+        stop_event.wait(interval)
+    return 0
+
+
+# --------------------------------------------------------------------- 命令实现
+def valid_dev_id(dev_id: str) -> str:
+    cleaned = (dev_id or "").strip().lower()
+    if not DEV_ID_RE.match(cleaned):
+        raise HelperError("设备 ID 格式错误（应为 vid:pid，例如 046d:c52b）")
+    return cleaned
+
+
+def parse_on(value: str) -> bool:
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    raise HelperError("--on 参数应为 1 或 0")
+
+
+def require_vm(vm: str) -> dict:
+    if not vm:
+        raise HelperError("缺少虚拟机名称")
+    item = find_vm(vm)
+    if item is None:
+        raise HelperError("虚拟机不存在")
+    return item
+
+
+def cmd_vms() -> dict:
+    return {"ok": True, "vms": list_vms(), "autoDaemon": auto_daemon_status()}
+
+
+def cmd_devices(vm: str) -> dict:
+    item = require_vm(vm)
+    cfg = load_config()
+    auto = set((cfg.get("auto") or {}).get(vm, []))
+    attached = attached_ids(vm) if item["running"] else set()
+    fixed = fixed_ids(vm)
+    devices = list_devices()
+    for dev in devices:
+        dev["attached"] = dev["id"] in attached
+        dev["fixed"] = dev["id"] in fixed
+        dev["auto"] = dev["id"] in auto
+    return {
+        "ok": True, "vm": vm, "running": item["running"],
+        "devices": devices, "autoDaemon": auto_daemon_status(),
+    }
+
+
+def cmd_hotplug(vm: str, dev_id: str, add: bool) -> dict:
+    dev_id = valid_dev_id(dev_id)
+    item = require_vm(vm)
+    if not item["running"]:
+        return {"ok": False, "msg": "虚拟机未运行，无法热插拔 USB 设备"}
+    ok, msg = hotplug(vm, dev_id, add)
+    if ok:
+        return {"ok": True, "msg": "已直通到虚拟机" if add else "已从虚拟机拔出"}
+    return {"ok": False, "msg": msg}
+
+
+def cmd_auto(vm: str, dev_id: str, on: bool) -> dict:
+    dev_id = valid_dev_id(dev_id)
+    require_vm(vm)
+    try:
+        with config_lock():
+            cfg = load_config()
+            auto = cfg.setdefault("auto", {})
+            rules = auto.setdefault(vm, [])
+            if on:
+                if dev_id not in rules:
+                    rules.append(dev_id)
+            else:
+                if dev_id in rules:
+                    rules.remove(dev_id)
+            if not rules:
+                auto.pop(vm, None)
+            save_config(cfg)
+    except PermissionError:
+        return {"ok": False, "msg": permission_message()}
+    except OSError as exc:
+        return {"ok": False, "msg": f"保存配置失败：{exc}"}
+
+    result: dict = {"ok": True, "msg": f"自动直通已{'开启' if on else '关闭'}"}
+    if on:
+        status = auto_daemon_status()
+        if not status["active"]:
+            started = service_start()
+            if started.get("ok"):
+                if isinstance(started.get("autoDaemon"), dict):
+                    status = started["autoDaemon"]
+                result["msg"] += "，" + started.get("msg", "后台服务已启动")
+            else:
+                result["msg"] += "；后台服务未运行，自动规则暂不生效"
+                if started.get("msg"):
+                    result["serviceError"] = started["msg"]
+        result["autoDaemon"] = status
+    else:
+        result["autoDaemon"] = auto_daemon_status()
+    return result
+
+
+def cmd_fixed(vm: str, dev_id: str, on: bool) -> dict:
+    dev_id = valid_dev_id(dev_id)
+    require_vm(vm)
+    ok, msg = set_fixed(vm, dev_id, on)
+    return {"ok": ok, "msg": msg}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog=APP, description="Cockpit USB 直通插件后端助手")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("vms", help="列出所有虚拟机及其运行状态")
+
+    p = sub.add_parser("devices", help="列出 USB 设备及其直通状态")
+    p.add_argument("--vm", required=True)
+
+    for name, help_text in (("attach", "热插拔直通 USB 设备"), ("detach", "热插拔拔出 USB 设备")):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("--vm", required=True)
+        p.add_argument("--id", dest="dev_id", required=True)
+
+    for name, help_text in (("auto", "增删自动直通规则"), ("fixed", "增删固定直通配置")):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("--vm", required=True)
+        p.add_argument("--id", dest="dev_id", required=True)
+        p.add_argument("--on", required=True)
+
+    sub.add_parser("service-start", help="启用并启动自动直通后台服务")
+    sub.add_parser("auto-daemon", help="前台运行自动直通守护进程（由 systemd 调用）")
+    return parser
+
+
+def emit(payload: dict) -> None:
+    print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.command == "auto-daemon":
+        return run_auto_daemon()
+
+    try:
+        if args.command == "vms":
+            emit(cmd_vms())
+        elif args.command == "devices":
+            emit(cmd_devices(args.vm))
+        elif args.command == "attach":
+            emit(cmd_hotplug(args.vm, args.dev_id, True))
+        elif args.command == "detach":
+            emit(cmd_hotplug(args.vm, args.dev_id, False))
+        elif args.command == "auto":
+            emit(cmd_auto(args.vm, args.dev_id, parse_on(args.on)))
+        elif args.command == "fixed":
+            emit(cmd_fixed(args.vm, args.dev_id, parse_on(args.on)))
+        elif args.command == "service-start":
+            emit(service_start())
+        else:  # pragma: no cover - argparse 已拦截
+            raise HelperError("未知命令")
+    except HelperError as exc:
+        emit({"ok": False, "msg": str(exc)})
+    except PermissionError:
+        emit({"ok": False, "msg": permission_message()})
+    except Exception as exc:  # 兜底，避免前端只看到退出码
+        emit({"ok": False, "msg": f"内部错误：{exc}"})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

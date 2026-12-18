@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# cockpit-usb-passthrough 安装脚本
+#
+#   sudo ./install.sh              系统级安装（推荐）
+#   ./install.sh --user            用户级安装（无需 root，便于试用/开发）
+#   sudo ./install.sh --uninstall  卸载系统级安装
+#   ./install.sh --user --uninstall 卸载用户级安装
+set -euo pipefail
+
+PKG_NAME="usb-passthrough"
+SERVICE="usb-passthrough-cockpit-auto.service"
+SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HELPER_SRC="${SRC_DIR}/cockpit-usb-passthrough"
+UNIT_TEMPLATE="${SRC_DIR}/usb-passthrough-cockpit-auto.service.in"
+
+usage() {
+  cat <<EOF
+用法：
+  sudo ./install.sh               系统级安装（推荐；安装到 /usr/share/cockpit 与系统服务）
+  ./install.sh --user             用户级安装（安装到 ~/.local，使用用户级 systemd 服务）
+  sudo ./install.sh --uninstall   卸载系统级安装
+  ./install.sh --user --uninstall 卸载用户级安装
+EOF
+}
+
+MODE=""
+ACTION="install"
+for arg in "$@"; do
+  case "$arg" in
+    --user) MODE="user" ;;
+    --system) MODE="system" ;;
+    --uninstall) ACTION="uninstall" ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "未知参数：$arg" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+if [[ -z "$MODE" ]]; then
+  if [[ "${EUID}" -eq 0 ]]; then
+    MODE="system"
+  else
+    echo "提示：未指定模式。系统级安装请使用：sudo $0；无需 root 的试用安装请使用：$0 --user" >&2
+    exit 1
+  fi
+fi
+
+if [[ "$MODE" == "system" && "${EUID}" -ne 0 ]]; then
+  echo "系统级安装需要 root 权限：请使用 sudo $0，或使用 $0 --user 进行用户级安装。" >&2
+  exit 1
+fi
+
+detect_libexecdir() {
+  local dir
+  for dir in /usr/local/libexec /usr/libexec /usr/local/lib/cockpit /usr/lib/cockpit; do
+    if [[ -e "${dir}/cockpit-askpass" ]]; then
+      echo "$dir"
+      return 0
+    fi
+  done
+  if [[ -d /usr/lib/cockpit ]]; then
+    echo "/usr/lib/cockpit"
+  else
+    echo "/usr/libexec"
+  fi
+}
+
+require_file() {
+  [[ -f "$1" ]] || { echo "缺少文件：$1" >&2; exit 1; }
+}
+
+PYTHON_BIN="$(command -v python3 || true)"
+if [[ -z "$PYTHON_BIN" ]]; then
+  echo "需要 python3" >&2
+  exit 1
+fi
+
+# ------------------------------------------------------------------ 路径
+if [[ "$MODE" == "system" ]]; then
+  COCKPIT_DIR="/usr/share/cockpit/${PKG_NAME}"
+  LIBEXEC_DIR="$(detect_libexecdir)"
+  HELPER_DEST="${LIBEXEC_DIR}/cockpit-usb-passthrough"
+  UNIT_DEST="/etc/systemd/system/${SERVICE}"
+  STATE_DIR="/var/lib/usb-passthrough-cockpit"
+  CONFIG_PATH="${STATE_DIR}/config.json"
+else
+  DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+  COCKPIT_DIR="${DATA_HOME}/cockpit/${PKG_NAME}"
+  HELPER_DEST="${HOME}/.local/libexec/cockpit-usb-passthrough"
+  UNIT_DEST="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user/${SERVICE}"
+  CONFIG_PATH="${XDG_CONFIG_HOME:-${HOME}/.config}/usb-passthrough-cockpit/config.json"
+fi
+
+for file in "$HELPER_SRC" "$UNIT_TEMPLATE" "$SRC_DIR/manifest.json" \
+            "$SRC_DIR/index.html" "$SRC_DIR/index.css" "$SRC_DIR/index.js"; do
+  require_file "$file"
+done
+
+# ------------------------------------------------------------------ 卸载
+if [[ "$ACTION" == "uninstall" ]]; then
+  if [[ "$MODE" == "system" ]]; then
+    systemctl disable --now "$SERVICE" >/dev/null 2>&1 || true
+    rm -f "$UNIT_DEST"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    rm -rf "$COCKPIT_DIR"
+    rm -f "$HELPER_DEST"
+    echo "已卸载系统级插件。配置保留在 ${STATE_DIR}，如需删除请手动 rm -rf。"
+  else
+    systemctl --user disable --now "$SERVICE" >/dev/null 2>&1 || true
+    rm -f "$UNIT_DEST"
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    rm -rf "$COCKPIT_DIR"
+    rm -f "$HELPER_DEST"
+    echo "已卸载用户级插件。配置保留在 ${CONFIG_PATH}，如需删除请手动 rm -rf。"
+  fi
+  exit 0
+fi
+
+# ------------------------------------------------------------------ 安装
+command -v virsh >/dev/null 2>&1 || echo "警告：未找到 virsh，请先安装 libvirt。" >&2
+command -v lsusb >/dev/null 2>&1 || echo "提示：未找到 lsusb（usbutils），将回退到 sysfs 读取设备名称。" >&2
+if ! id -nG | tr ' ' '\n' | grep -qx libvirt; then
+  echo "提示：当前用户不在 libvirt 组；若不在 Cockpit 中启用管理员访问，可能无权操作虚拟机。" >&2
+fi
+
+install -d -m 0755 "$COCKPIT_DIR" "$(dirname "$HELPER_DEST")" "$(dirname "$UNIT_DEST")"
+install -m 0755 "$HELPER_SRC" "$HELPER_DEST"
+install -m 0644 "$SRC_DIR/index.html" "$COCKPIT_DIR/index.html"
+install -m 0644 "$SRC_DIR/index.css" "$COCKPIT_DIR/index.css"
+install -m 0644 "$SRC_DIR/index.js" "$COCKPIT_DIR/index.js"
+
+if [[ "$MODE" == "system" ]]; then
+  install -d -m 0755 "$STATE_DIR"
+  install -m 0644 "$SRC_DIR/manifest.json" "$COCKPIT_DIR/manifest.json"
+  sed -e "s|@PYTHON@|${PYTHON_BIN}|g" \
+      -e "s|@HELPER@|${HELPER_DEST}|g" \
+      "$UNIT_TEMPLATE" > "$UNIT_DEST"
+  chmod 0644 "$UNIT_DEST"
+
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+    if ! systemctl enable --now "$SERVICE"; then
+      echo "警告：后台自动直通服务启动失败；可稍后运行：systemctl enable --now ${SERVICE}" >&2
+    fi
+  fi
+
+  cat <<EOF
+已安装系统级插件：
+  插件文件：${COCKPIT_DIR}
+  后端助手：${HELPER_DEST}
+  后台服务：${UNIT_DEST}
+  自动直通配置：${CONFIG_PATH}
+
+打开 Cockpit，在菜单「系统」中点击「USB 直通」。
+如果切换自动/固定直通时提示权限不足，请在 Cockpit 顶部开启「管理员访问」。
+EOF
+else
+  # 用户级安装：改写 manifest.json，指向用户目录里的助手与配置
+  "$PYTHON_BIN" - "$SRC_DIR/manifest.json" "$COCKPIT_DIR/manifest.json" \
+    "$HELPER_DEST" "$CONFIG_PATH" <<'PY'
+import json
+import sys
+
+src, dst, helper, config_path = sys.argv[1:5]
+with open(src, encoding="utf-8") as f:
+    manifest = json.load(f)
+config = manifest.setdefault("config", {})
+config["helper"] = helper
+config["configPath"] = config_path
+config["superuser"] = False
+with open(dst, "w", encoding="utf-8") as f:
+    json.dump(manifest, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+PY
+  chmod 0644 "$COCKPIT_DIR/manifest.json"
+
+  sed -e "s|@PYTHON@|${PYTHON_BIN}|g" \
+      -e "s|@HELPER@|${HELPER_DEST}|g" \
+      -e "s|WantedBy=multi-user.target|WantedBy=default.target|g" \
+      "$UNIT_TEMPLATE" > "$UNIT_DEST"
+  chmod 0644 "$UNIT_DEST"
+
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    systemctl --user daemon-reload || true
+    if ! systemctl --user enable --now "$SERVICE"; then
+      echo "警告：用户级后台自动直通服务启动失败；可稍后运行：systemctl --user enable --now ${SERVICE}" >&2
+    fi
+  else
+    echo "警告：无法连接用户级 systemd，自动直通后台服务未启动。" >&2
+  fi
+
+  cat <<EOF
+已安装用户级插件：
+  插件文件：${COCKPIT_DIR}
+  后端助手：${HELPER_DEST}
+  后台服务：${UNIT_DEST}
+  自动直通配置：${CONFIG_PATH}
+
+重新登录 Cockpit 后，在菜单「系统」中点击「USB 直通」。
+用户级安装以当前用户身份运行 virsh，需要当前用户在 libvirt 组中。
+EOF
+fi

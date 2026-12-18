@@ -1,0 +1,7 @@
+*.pkg.tar.zst
+__pycache__/
+*.pyc
+src/
+pkg/
+node_modules/
+tests/ui/shots/

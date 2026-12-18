@@ -1,0 +1,30 @@
+{
+  "version": 0,
+  "requires": {
+    "cockpit": "260"
+  },
+  "menu": {
+    "index": {
+      "label": "USB 直通",
+      "order": 61,
+      "keywords": [
+        {
+          "matches": [
+            "usb",
+            "passthrough",
+            "直通",
+            "虚拟机",
+            "vm",
+            "virtual machine",
+            "libvirt",
+            "kvm",
+            "redirection"
+          ]
+        }
+      ]
+    }
+  },
+  "config": {
+    "helper": "${libexecdir}/cockpit-usb-passthrough"
+  }
+}
