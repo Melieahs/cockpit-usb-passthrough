@@ -230,8 +230,11 @@ PY
 
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
-    if ! systemctl enable --now "$SERVICE"; then
-      echo "警告：后台自动直通服务启动失败；可稍后运行：systemctl enable --now ${SERVICE}" >&2
+    # 升级时也要重启已在运行的旧进程，使其读取新助手和新的配置路径
+    if systemctl enable "$SERVICE" >/dev/null 2>&1 && systemctl restart "$SERVICE"; then
+      :
+    else
+      echo "警告：后台自动直通服务启动失败；可稍后运行：systemctl restart ${SERVICE}" >&2
     fi
   fi
 
@@ -274,8 +277,11 @@ PY
 
   if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     systemctl --user daemon-reload || true
-    if ! systemctl --user enable --now "$SERVICE"; then
-      echo "警告：用户级后台自动直通服务启动失败；可稍后运行：systemctl --user enable --now ${SERVICE}" >&2
+    # 升级时也要重启已在运行的旧进程，使其读取新助手和新的配置路径
+    if systemctl --user enable "$SERVICE" >/dev/null 2>&1 && systemctl --user restart "$SERVICE"; then
+      :
+    else
+      echo "警告：用户级后台自动直通服务启动失败；可稍后运行：systemctl --user restart ${SERVICE}" >&2
     fi
   else
     echo "警告：无法连接用户级 systemd，自动直通后台服务未启动。" >&2
