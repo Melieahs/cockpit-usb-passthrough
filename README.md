@@ -33,9 +33,34 @@
 
 ## 安装
 
-### 方式一：安装脚本（系统级，推荐）
+### 一行命令安装（推荐）
+
+系统级安装（需要输入 sudo 密码）：
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/Melieahs/cockpit-usb-passthrough/main/install.sh | sudo bash
+```
+
+用户级安装（无需 root，当前用户需在 `libvirt` 组）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Melieahs/cockpit-usb-passthrough/main/install.sh | bash -s -- --user
+```
+
+脚本会自动下载本仓库源码包并完成安装，无需先克隆仓库。
+
+一行命令卸载（系统级 / 用户级）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Melieahs/cockpit-usb-passthrough/main/install.sh | sudo bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/Melieahs/cockpit-usb-passthrough/main/install.sh | bash -s -- --user --uninstall
+```
+
+### 方式一：本地脚本（系统级）
+
+```bash
+git clone https://github.com/Melieahs/cockpit-usb-passthrough.git
+cd cockpit-usb-passthrough
 sudo ./install.sh
 ```
 
@@ -53,7 +78,7 @@ sudo ./install.sh
 sudo ./install.sh --uninstall
 ```
 
-### 方式二：安装脚本（用户级，无需 root）
+### 方式二：本地脚本（用户级，无需 root）
 
 ```bash
 ./install.sh --user

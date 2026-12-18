@@ -5,11 +5,45 @@
 #   ./install.sh --user            用户级安装（无需 root，便于试用/开发）
 #   sudo ./install.sh --uninstall  卸载系统级安装
 #   ./install.sh --user --uninstall 卸载用户级安装
+#
+# 也可以不克隆仓库，直接在终端一行安装（脚本会自动下载本仓库源码包）：
+#   curl -fsSL https://raw.githubusercontent.com/Melieahs/cockpit-usb-passthrough/main/install.sh | sudo bash
 set -euo pipefail
 
 PKG_NAME="usb-passthrough"
 SERVICE="usb-passthrough-cockpit-auto.service"
-SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# 判断是否在源码目录内直接运行；否则（如 curl | bash）自动下载源码包后再安装
+SELF_PATH="${BASH_SOURCE[0]:-}"
+SRC_DIR=""
+if [[ -n "$SELF_PATH" && -f "$SELF_PATH" ]]; then
+  CANDIDATE_DIR="$(cd "$(dirname "$SELF_PATH")" 2>/dev/null && pwd || true)"
+  if [[ -n "$CANDIDATE_DIR" && -f "$CANDIDATE_DIR/cockpit-usb-passthrough" && -f "$CANDIDATE_DIR/index.html" ]]; then
+    SRC_DIR="$CANDIDATE_DIR"
+  fi
+fi
+
+if [[ -z "$SRC_DIR" ]]; then
+  REPO_TARBALL="${COCKPIT_USB_PASSTHROUGH_TARBALL:-https://github.com/Melieahs/cockpit-usb-passthrough/archive/refs/heads/main.tar.gz}"
+  command -v tar >/dev/null 2>&1 || { echo "需要 tar 命令来解压源码包" >&2; exit 1; }
+  TMP_SRC="$(mktemp -d "${TMPDIR:-/tmp}/cockpit-usb-passthrough.XXXXXX")"
+  trap 'rm -rf "$TMP_SRC"' EXIT
+  echo "==> 下载 cockpit-usb-passthrough 源码：$REPO_TARBALL"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$REPO_TARBALL" -o "$TMP_SRC/src.tar.gz" || { echo "下载失败：$REPO_TARBALL" >&2; exit 1; }
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$TMP_SRC/src.tar.gz" "$REPO_TARBALL" || { echo "下载失败：$REPO_TARBALL" >&2; exit 1; }
+  else
+    echo "需要 curl 或 wget 来下载源码" >&2
+    exit 1
+  fi
+  mkdir -p "$TMP_SRC/src"
+  tar -xzf "$TMP_SRC/src.tar.gz" -C "$TMP_SRC/src" --strip-components=1 || { echo "解压源码包失败" >&2; exit 1; }
+  rc=0
+  bash "$TMP_SRC/src/install.sh" "$@" || rc=$?
+  exit "$rc"
+fi
+
 HELPER_SRC="${SRC_DIR}/cockpit-usb-passthrough"
 UNIT_TEMPLATE="${SRC_DIR}/usb-passthrough-cockpit-auto.service.in"
 
