@@ -1,6 +1,6 @@
 # Maintainer: cockpit-usb-passthrough contributors
 pkgname=cockpit-usb-passthrough
-pkgver=1.0.0
+pkgver=1.1.0
 pkgrel=1
 pkgdesc="Cockpit plugin to manage USB passthrough for KVM/libvirt virtual machines"
 arch=('any')
@@ -43,6 +43,7 @@ package() {
 
   sed -e "s|@PYTHON@|/usr/bin/python3|g" \
       -e "s|@HELPER@|/usr/lib/cockpit/cockpit-usb-passthrough|g" \
+      -e "s|@ENV_CONFIG@|Environment=\"USB_PASSTHROUGH_CONFIG=/var/lib/usb-passthrough-cockpit/config.json\"|g" \
       -e "s|WantedBy=multi-user.target|WantedBy=multi-user.target|g" \
       "$srcdir/usb-passthrough-cockpit-auto.service.in" \
       > "$srcdir/usb-passthrough-cockpit-auto.service"

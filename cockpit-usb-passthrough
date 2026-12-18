@@ -25,7 +25,7 @@ import time
 import xml.etree.ElementTree as ET
 
 APP = "cockpit-usb-passthrough"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 SERVICE_NAME = "usb-passthrough-cockpit-auto.service"
 DEFAULT_CONFIG = "/var/lib/usb-passthrough-cockpit/config.json"
 VIRSH_URI = "qemu:///system"
@@ -45,20 +45,27 @@ def config_path() -> str:
     return os.environ.get("USB_PASSTHROUGH_CONFIG") or DEFAULT_CONFIG
 
 
-def load_config() -> dict:
-    """读取配置；文件不存在或损坏时返回空配置。"""
-    cfg = {"auto": {}}
+# 共享配置路径说明：
+# 与独立版 usb-passthrough-web 共用同一份 config.json：独立版保存 port/bind/vm/
+# password/secret/auto 等全部字段，插件只读写其中的 auto 映射，其余字段原样保留；
+# 双方使用同一个 <config>.lock 文件加排他锁，插件以 root 身份写入时会保留原文件所有者/权限。
+
+
+def read_raw_config() -> dict:
+    """读取原始 JSON 对象；文件不存在或损坏时返回 {}。"""
     try:
         with open(config_path(), encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
-        return cfg
-    if not isinstance(data, dict):
-        return cfg
-    auto = data.get("auto")
-    if isinstance(auto, dict):
-        clean = {}
-        for vm, ids in auto.items():
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def normalize_auto(value) -> dict:
+    """规范化 auto 映射，过滤非法设备 ID。"""
+    auto: dict = {}
+    if isinstance(value, dict):
+        for vm, ids in value.items():
             if not isinstance(vm, str) or not isinstance(ids, list):
                 continue
             rules = []
@@ -66,19 +73,29 @@ def load_config() -> dict:
                 if isinstance(dev_id, str) and DEV_ID_RE.match(dev_id) and dev_id not in rules:
                     rules.append(dev_id)
             if rules:
-                clean[vm] = rules
-        cfg["auto"] = clean
-    return cfg
+                auto[vm] = rules
+    return auto
+
+
+def load_config() -> dict:
+    """读取配置中的自动直通规则；兼容与原版 usb-passthrough-web 共享的完整配置文件。"""
+    return {"auto": normalize_auto(read_raw_config().get("auto"))}
 
 
 @contextlib.contextmanager
 def config_lock():
-    """对配置文件加排他锁，避免前端请求与守护进程互相覆盖。"""
+    """对配置文件加排他锁（与原版共用相同的 <config>.lock 文件）。"""
     path = config_path()
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
     fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
     try:
+        # 共享用户配置时，root 助手创建的锁文件应归属配置目录所有者，桌面用户才能再次加锁
+        if os.geteuid() == 0:
+            with contextlib.suppress(OSError):
+                dir_stat = os.stat(directory)
+                os.fchown(fd, dir_stat.st_uid, dir_stat.st_gid)
+                os.fchmod(fd, 0o644)
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
@@ -88,9 +105,17 @@ def config_lock():
 
 
 def save_config(cfg: dict) -> None:
+    """原子写入配置，并保留原文件权限/所有者（共享原版配置时不改变其归属）。"""
     path = config_path()
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
+    try:
+        existing = os.stat(path)
+    except OSError:
+        existing = None
+    dir_stat = None
+    with contextlib.suppress(OSError):
+        dir_stat = os.stat(directory)
     fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".json", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -98,7 +123,14 @@ def save_config(cfg: dict) -> None:
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp, 0o644)
+        if existing is not None:
+            os.chmod(tmp, existing.st_mode & 0o777)
+            if os.geteuid() == 0:
+                os.chown(tmp, existing.st_uid, existing.st_gid)
+        else:
+            os.chmod(tmp, 0o644)
+            if os.geteuid() == 0 and dir_stat is not None:
+                os.chown(tmp, dir_stat.st_uid, dir_stat.st_gid)
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -556,8 +588,8 @@ def cmd_auto(vm: str, dev_id: str, on: bool) -> dict:
     require_vm(vm)
     try:
         with config_lock():
-            cfg = load_config()
-            auto = cfg.setdefault("auto", {})
+            raw = read_raw_config()
+            auto = normalize_auto(raw.get("auto"))
             rules = auto.setdefault(vm, [])
             if on:
                 if dev_id not in rules:
@@ -567,7 +599,8 @@ def cmd_auto(vm: str, dev_id: str, on: bool) -> dict:
                     rules.remove(dev_id)
             if not rules:
                 auto.pop(vm, None)
-            save_config(cfg)
+            raw["auto"] = auto
+            save_config(raw)
     except PermissionError:
         return {"ok": False, "msg": permission_message()}
     except OSError as exc:

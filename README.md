@@ -132,8 +132,9 @@ sudo systemctl enable --now usb-passthrough-cockpit-auto.service  # 可选
 
 ## 配置与后台服务
 
-自动直通规则保存在 `/var/lib/usb-passthrough-cockpit/config.json`（可用环境变量
-`USB_PASSTHROUGH_CONFIG` 覆盖路径）：
+自动直通规则默认保存在 `/var/lib/usb-passthrough-cockpit/config.json`（可用环境变量
+`USB_PASSTHROUGH_CONFIG` 覆盖路径）；如果同时安装了原版独立版 `usb-passthrough-web`，
+安装脚本会自动改为与其共享 `~/.config/usb-passthrough-web/config.json`（见下节）：
 
 ```json
 {
@@ -143,6 +144,19 @@ sudo systemctl enable --now usb-passthrough-cockpit-auto.service  # 可选
   }
 }
 ```
+
+### 与原版 usb-passthrough-web 共享自动直通
+
+同时使用本插件和原版独立版时，安装脚本会自动检测原版的
+`~/.config/usb-passthrough-web/config.json`（系统级安装通过 `SUDO_USER` 的主目录，
+用户级安装使用当前用户），并把插件配置路径指向它：
+
+- 两个界面读写同一份 `auto` 规则并保持同步；插件只修改 `auto`，原版的 `port`、`bind`、
+  `vm`、`password`、`secret` 等字段原样保留。
+- 双方共用 `<config>.lock` 文件锁并原子写入；插件以 root 身份写入时会保留原文件所有者和权限。
+- 插件后台服务通过 `USB_PASSTHROUGH_CONFIG` 读取同一份配置；原版检测到插件后台服务正在运行
+  且使用同一配置时，会让出自动直通扫描，避免两个守护进程重复挂载；插件服务未运行时仍由原版负责自动直通。
+- 如果之前已经装过插件或原版，升级后重新运行一次插件安装命令即可生效。
 
 后台服务 `usb-passthrough-cockpit-auto.service` 运行：
 

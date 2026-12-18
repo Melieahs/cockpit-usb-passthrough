@@ -108,20 +108,46 @@ if [[ -z "$PYTHON_BIN" ]]; then
   exit 1
 fi
 
+sed_escape() { printf '%s' "$1" | sed -e 's/[&|\\]/\\&/g'; }
+
 # ------------------------------------------------------------------ 路径
+# 若检测到原版 usb-passthrough-web，则与其共享 ~/.config/usb-passthrough-web/config.json 中的 auto 规则
+SHARED_CONFIG=""
 if [[ "$MODE" == "system" ]]; then
   COCKPIT_DIR="/usr/share/cockpit/${PKG_NAME}"
   LIBEXEC_DIR="$(detect_libexecdir)"
   HELPER_DEST="${LIBEXEC_DIR}/cockpit-usb-passthrough"
   UNIT_DEST="/etc/systemd/system/${SERVICE}"
   STATE_DIR="/var/lib/usb-passthrough-cockpit"
-  CONFIG_PATH="${STATE_DIR}/config.json"
+  ORIG_USER="${SUDO_USER:-}"
+  ORIG_HOME=""
+  if [[ -n "$ORIG_USER" && "$ORIG_USER" != "root" ]] && command -v getent >/dev/null 2>&1; then
+    ORIG_HOME="$(getent passwd "$ORIG_USER" | cut -d: -f6 || true)"
+  fi
+  if [[ -n "$ORIG_HOME" ]]; then
+    ORIG_DIR="${ORIG_HOME}/.config/usb-passthrough-web"
+    if [[ -f "${ORIG_DIR}/config.json" || -d "$ORIG_DIR" ]] || command -v usb-passthrough-web >/dev/null 2>&1; then
+      SHARED_CONFIG="${ORIG_DIR}/config.json"
+    fi
+  fi
+  CONFIG_PATH="${SHARED_CONFIG:-${STATE_DIR}/config.json}"
 else
   DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
   COCKPIT_DIR="${DATA_HOME}/cockpit/${PKG_NAME}"
   HELPER_DEST="${HOME}/.local/libexec/cockpit-usb-passthrough"
   UNIT_DEST="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user/${SERVICE}"
-  CONFIG_PATH="${XDG_CONFIG_HOME:-${HOME}/.config}/usb-passthrough-cockpit/config.json"
+  ORIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/usb-passthrough-web"
+  if [[ -f "${ORIG_DIR}/config.json" || -d "$ORIG_DIR" ]] || command -v usb-passthrough-web >/dev/null 2>&1; then
+    SHARED_CONFIG="${ORIG_DIR}/config.json"
+    CONFIG_PATH="$SHARED_CONFIG"
+  else
+    CONFIG_PATH="${XDG_CONFIG_HOME:-${HOME}/.config}/usb-passthrough-cockpit/config.json"
+  fi
+fi
+ENV_CONFIG_LINE="Environment=\"USB_PASSTHROUGH_CONFIG=${CONFIG_PATH}\""
+CONFIG_NOTE=""
+if [[ -n "$SHARED_CONFIG" ]]; then
+  CONFIG_NOTE="（与原版 usb-passthrough-web 共享自动规则）"
 fi
 
 for file in "$HELPER_SRC" "$UNIT_TEMPLATE" "$SRC_DIR/manifest.json" \
@@ -137,7 +163,11 @@ if [[ "$ACTION" == "uninstall" ]]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     rm -rf "$COCKPIT_DIR"
     rm -f "$HELPER_DEST"
-    echo "已卸载系统级插件。配置保留在 ${STATE_DIR}，如需删除请手动 rm -rf。"
+    if [[ -n "$SHARED_CONFIG" ]]; then
+      echo "已卸载系统级插件。原版共享配置保留在 ${CONFIG_PATH}。"
+    else
+      echo "已卸载系统级插件。配置保留在 ${STATE_DIR}，如需删除请手动 rm -rf。"
+    fi
   else
     systemctl --user disable --now "$SERVICE" >/dev/null 2>&1 || true
     rm -f "$UNIT_DEST"
@@ -157,6 +187,9 @@ if ! id -nG | tr ' ' '\n' | grep -qx libvirt; then
 fi
 
 install -d -m 0755 "$COCKPIT_DIR" "$(dirname "$HELPER_DEST")" "$(dirname "$UNIT_DEST")"
+if [[ -n "$SHARED_CONFIG" && "$MODE" == "user" ]]; then
+  install -d -m 0755 "$(dirname "$SHARED_CONFIG")"
+fi
 install -m 0755 "$HELPER_SRC" "$HELPER_DEST"
 install -m 0644 "$SRC_DIR/index.html" "$COCKPIT_DIR/index.html"
 install -m 0644 "$SRC_DIR/index.css" "$COCKPIT_DIR/index.css"
@@ -164,9 +197,34 @@ install -m 0644 "$SRC_DIR/index.js" "$COCKPIT_DIR/index.js"
 
 if [[ "$MODE" == "system" ]]; then
   install -d -m 0755 "$STATE_DIR"
-  install -m 0644 "$SRC_DIR/manifest.json" "$COCKPIT_DIR/manifest.json"
+  # 共享原版配置时，确保配置目录存在并归属桌面用户
+  if [[ -n "$SHARED_CONFIG" ]]; then
+    ORIG_DIR="$(dirname "$SHARED_CONFIG")"
+    if [[ ! -d "$ORIG_DIR" && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+      install -d -m 0755 -o "$SUDO_USER" -g "$(id -gn "$SUDO_USER")" "$ORIG_DIR" 2>/dev/null \
+        || install -d -m 0755 "$ORIG_DIR"
+    fi
+  fi
+  if [[ -n "$SHARED_CONFIG" ]]; then
+    "$PYTHON_BIN" - "$SRC_DIR/manifest.json" "$COCKPIT_DIR/manifest.json" "$CONFIG_PATH" <<'PY'
+import json
+import sys
+
+src, dst, config_path = sys.argv[1:4]
+with open(src, encoding="utf-8") as f:
+    manifest = json.load(f)
+manifest.setdefault("config", {})["configPath"] = config_path
+with open(dst, "w", encoding="utf-8") as f:
+    json.dump(manifest, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+PY
+  else
+    install -m 0644 "$SRC_DIR/manifest.json" "$COCKPIT_DIR/manifest.json"
+  fi
+  chmod 0644 "$COCKPIT_DIR/manifest.json"
   sed -e "s|@PYTHON@|${PYTHON_BIN}|g" \
       -e "s|@HELPER@|${HELPER_DEST}|g" \
+      -e "s|@ENV_CONFIG@|$(sed_escape "$ENV_CONFIG_LINE")|g" \
       "$UNIT_TEMPLATE" > "$UNIT_DEST"
   chmod 0644 "$UNIT_DEST"
 
@@ -182,7 +240,7 @@ if [[ "$MODE" == "system" ]]; then
   插件文件：${COCKPIT_DIR}
   后端助手：${HELPER_DEST}
   后台服务：${UNIT_DEST}
-  自动直通配置：${CONFIG_PATH}
+  自动直通配置：${CONFIG_PATH}${CONFIG_NOTE}
 
 打开 Cockpit，在菜单「系统」中点击「USB 直通」。
 如果切换自动/固定直通时提示权限不足，请在 Cockpit 顶部开启「管理员访问」。
@@ -209,6 +267,7 @@ PY
 
   sed -e "s|@PYTHON@|${PYTHON_BIN}|g" \
       -e "s|@HELPER@|${HELPER_DEST}|g" \
+      -e "s|@ENV_CONFIG@|$(sed_escape "$ENV_CONFIG_LINE")|g" \
       -e "s|WantedBy=multi-user.target|WantedBy=default.target|g" \
       "$UNIT_TEMPLATE" > "$UNIT_DEST"
   chmod 0644 "$UNIT_DEST"
@@ -227,7 +286,7 @@ PY
   插件文件：${COCKPIT_DIR}
   后端助手：${HELPER_DEST}
   后台服务：${UNIT_DEST}
-  自动直通配置：${CONFIG_PATH}
+  自动直通配置：${CONFIG_PATH}${CONFIG_NOTE}
 
 重新登录 Cockpit 后，在菜单「系统」中点击「USB 直通」。
 用户级安装以当前用户身份运行 virsh，需要当前用户在 libvirt 组中。

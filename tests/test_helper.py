@@ -367,6 +367,41 @@ class HelperTest(unittest.TestCase):
         devs = {d["id"]: d for d in self.call("devices", "--vm", "win11")["devices"]}
         self.assertFalse(devs["046d:c548"]["auto"])
 
+    def test_auto_preserves_shared_original_config(self):
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        original = {
+            "port": 8765,
+            "bind": "0.0.0.0",
+            "vm": "win11",
+            "secret": "deadbeef",
+            "password": "pbkdf2$1000$00$00",
+            "custom": {"keep": True},
+            "auto": {"macos": ["1a86:8095"]},
+        }
+        self.config.write_text(json.dumps(original), encoding="utf-8")
+        self.config.chmod(0o600)
+
+        out = self.call("auto", "--vm", "win11", "--id", "046d:c548", "--on", "1")
+        self.assertTrue(out["ok"], out)
+        data = json.loads(self.config.read_text(encoding="utf-8"))
+        for key in ("port", "bind", "vm", "secret", "password", "custom"):
+            self.assertEqual(data[key], original[key], key)
+        self.assertEqual(data["auto"], {"macos": ["1a86:8095"], "win11": ["046d:c548"]})
+        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
+        # 原版已配置在 macos 上的自动规则在插件设备列表中可见
+        macos_devs = {d["id"]: d for d in self.call("devices", "--vm", "macos")["devices"]}
+        self.assertTrue(macos_devs["1a86:8095"]["auto"])
+
+        out = self.call("auto", "--vm", "win11", "--id", "046d:c548", "--on", "0")
+        self.assertTrue(out["ok"], out)
+        data = json.loads(self.config.read_text(encoding="utf-8"))
+        self.assertNotIn("win11", data["auto"])
+        self.assertEqual(data["auto"], {"macos": ["1a86:8095"]})
+        self.assertEqual(data["secret"], "deadbeef")
+        self.assertEqual(data["custom"], {"keep": True})
+        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
+        self.assertTrue((self.config.parent / "config.json.lock").exists())
+
     def test_auto_starts_service_when_unit_available(self):
         (self.state / "unit_available").write_text("1")
         out = self.call("auto", "--vm", "win11", "--id", "046d:c548", "--on", "1")
